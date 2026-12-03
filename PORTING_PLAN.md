@@ -162,6 +162,62 @@ Parity vs transformers Qwen2ForCausalLM (real weights, layers 22-27 + final norm
   (absmax 1546), cos 1.0; BF16: connector cos 0.9915, cap_feats cos 0.9972 -> default the connector to FP32
   (~6 GB, 0.18 s) unless image tests show BF16 is fine. Upstream on CUDA runs it under bf16 autocast.
 
+## 8d. Phase 3 results (verified on M3 Max 128 GB, MLX, 2026-12-04 +07)
+
+**New pure-MLX parts**: BailingMoeV2 MLLM (`ea76c92`, layer-wise parity vs upstream FP32), Qwen2.5-VL vision
+tower + linear_proj (`472adba`), processor (ids / pixels / ref bit-exact vs upstream), end-to-end
+`LayerDecomposePipeline` + `scripts/run_e2e.py` (`d4718ad`), `scripts/compare_e2e.py` (`b1a4a02`), DiT speed
+options `quantize_dit`, compiled RoPE, fused fast paths (`b76422f`, `7759e13`), CLI flags `--dit-bits`, `--fast`
+(`13aa338`). Test suite: 26 passed (`runs/pytest_phase3.log`).
+
+**End-to-end 512 px, pure MLX vs upstream torch MPS BF16** (christmas_poster sample, 6 layers, gen 544x448,
+seed 42, 12-step schedule / 11 DiT steps, CFG 2, upstream torch noise injected via `--noise
+runs/ref/xmas_noise_F7.npy`; MLX: BF16 DiT, FP32 connector, BF16 LLM, FP32 VAE):
+* Conditioning vs upstream FP32 dump: cap_feats cos 0.99543 (rel-L2 0.0955), cap_feats_2 cos 0.99898.
+* Final latents, per frame (7 frames): cos min 0.99918 / mean 0.99938 / max 0.99978; rel-L2 0.021-0.041.
+* RGBA PNGs: PSNR 47.5-50.8 dB (mean 49.5); mean |d| 0.33-0.47 / 255, max |d| 17-74 / 255 (edge pixels;
+  0.05-0.85 % of pixels differ by > 8 / 255).
+* Alpha: mask IoU (alpha > 0.5) min 0.940 / mean 0.982; mean |alpha diff| <= 0.0012 (max 74 / 255 on edges).
+* Re-run at HEAD gives bit-identical metrics to the 23:14 run (deterministic).
+* Side-by-side (top MLX, bottom upstream): `outputs/compare_xmas_phase3_mlx_vs_upstream.png`, metrics
+  `outputs/compare_xmas_phase3_mlx_vs_upstream.json`, `runs/compare_phase3*.log`.
+* Time / memory (`runs/e2e_phase3_inj.log`, `/usr/bin/time -l`): wall 697 s total; conditioning 9.4 s
+  (vision 1.9 s, LLM load 6.1 s, LLM forward 0.4 s, connector 0.9 s); diffusion 686.8 s for 11 steps
+  (49-84 s/step, 7 latent frames + ref, CFG batch 2); MLX peak 32.8 GiB during conditioning (BF16 LLM),
+  22.6 GiB during diffusion; process peak memory footprint 62.4 GiB (66,958,204,536 B; all models resident).
+  Upstream torch MPS BF16 on the same machine: 648.2 s denoise.
+
+**DiT speed variants at 512 px** (`scripts/bench_dit_variants.py`, one CFG-batched forward, 4 noisy + 1 ref
+frame, random inputs, best of 2 timed runs after warm-up; cos vs the FP32 DiT output on the same inputs).
+Absolute s/step varies 20-40 % between sessions on this machine (thermal / background load: bf16 measured
+16.6, 19.6, 24.3 and 31.5 s/step in four sessions), so compare within a session:
+
+| variant | s/step (run A) | s/step (run B) | peak GiB | weights GiB | cos vs FP32 | rel-L2 vs FP32 |
+|---|---|---|---|---|---|---|
+| fp32 | 22.71 | 31.49 | 25.6 | 22.9 | 1 (ref) | 0 |
+| bf16 (default) | 16.56 | 19.62 | 13.1 | 11.5 | 0.99603 | 0.0895 |
+| rope_compiled | 17.75 | - | 13.1 | 11.5 | 0.99603 | 0.0895 |
+| fast (fused paths) | (46.5, machine slept) | 20.60 | 16.2 | 11.5 | 0.99603 | 0.0895 |
+| q8 (block linears) | 34.04 | - | 7.8 | 6.1 | 0.99509 | 0.0996 |
+| fast_q8 | 27.62 | - | 7.8 | 6.1 | 0.99509 | 0.0996 |
+| q4 | 27.86 | - | 4.9 | 3.4 | 0.84746 | 0.5351 |
+
+Run A = `runs/bench_variants_512_vs_fp32.json`, run B = `runs/bench_variants_512_fast_vs_fp32.json`.
+1024 px (`runs/bench_variants_1024.json`, single cold pass): bf16 391.5 s/step, peak 19.8 GiB; q8 485.8 s/step,
+peak 14.4 GiB, cos vs bf16 0.99717.
+Conclusions: BF16 eager stays the default. rope_compiled / fast are numerically identical to BF16 but give
+no speed-up (fast costs +3 GiB). q8 halves DiT weights (6.1 GiB) at cos 0.9951 vs FP32 (BF16 itself is
+0.9960) but is slower per step (dequant cost; compute-bound); use it only when memory-bound. q4 is not usable
+(cos 0.85). The step cost is matmul / attention throughput bound; real speed-ups need fewer tokens or steps.
+
+**Remaining gaps after Phase 3**
+* Seeded noise is not torch-compatible: parity runs inject upstream noise; `--seed` alone gives a different
+  (valid) sample.
+* Conditioning peak 32.8 GiB (BF16 LLM); 8-bit experts (`--expert-bits 8`) not yet measured end-to-end.
+  Models are not freed between stages (process footprint 62.4 GiB).
+* No e2e quality run yet for q8 DiT, FP32 DiT, 1024 px, or the bbox / rigging samples.
+* No MLX-format weight export / HF packaging yet (needs the user's go-ahead before any upload).
+
 ## 9. Open questions
 
 1. Seeded-noise parity with `torch.manual_seed` without torch at runtime (implement MT19937→Box–Muller
