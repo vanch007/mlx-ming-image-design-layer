@@ -131,8 +131,9 @@ class ConditionHeads(nn.Module):
 # ---------------------------------------------------------------------------------------------
 
 
-def load_connector(model_dir: str | Path, dtype=mx.bfloat16, layer_ids: list[int] | None = None) -> Qwen2Connector:
-    """Load ``connector/`` (FP32 on disk) -> ``dtype``. ``layer_ids`` builds a truncated stack from
+def load_connector(model_dir: str | Path, dtype=mx.float32, layer_ids: list[int] | None = None) -> Qwen2Connector:
+    """Load ``connector/`` (FP32 on disk) -> ``dtype`` (default FP32: BF16 drifts to cos 0.9915 over 28
+    layers, see PORTING_PLAN 8c; FP32 costs ~6 GB and ~0.2 s). ``layer_ids`` builds a truncated stack from
     the given checkpoint layers (in order) — used by parity tests while shards are downloading."""
     d = Path(model_dir) / "connector"
     cfg = ConnectorConfig.from_json(d / "config.json")
