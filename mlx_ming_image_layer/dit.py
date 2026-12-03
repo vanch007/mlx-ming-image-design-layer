@@ -135,8 +135,8 @@ class Attention(nn.Module):
         if self.norm_q is not None:
             q = self.norm_q(q)
             k = self.norm_k(k)
-        q = apply_rope(q, cos, sin).transpose(0, 2, 1, 3)
-        k = apply_rope(k, cos, sin).transpose(0, 2, 1, 3)
+        q = _ROPE[0](q, cos, sin).transpose(0, 2, 1, 3)
+        k = _ROPE[0](k, cos, sin).transpose(0, 2, 1, 3)
         o = mx.fast.scaled_dot_product_attention(q, k, v.transpose(0, 2, 1, 3), scale=self.head_dim**-0.5)
         return self.to_out[0](o.transpose(0, 2, 1, 3).reshape(b, l, -1))
 
@@ -328,3 +328,27 @@ def load_dit(model_dir: str | Path, dtype=mx.bfloat16, allow_missing: bool = Fal
     model = DiffusionTransformer(cfg)
     report = load_dit_weights(model, Path(model_dir) / "transformer", dtype=dtype, allow_missing=allow_missing)
     return model, report
+
+
+# ---------------------------------------------------------------------------------------------
+# speed options (Phase 3)
+# ---------------------------------------------------------------------------------------------
+
+_ROPE = [apply_rope]
+
+
+def set_compiled_rope(enabled: bool = True):
+    """Use an ``mx.compile``-fused RoPE (same math, fewer kernels / fp32 round trips)."""
+    _ROPE[0] = mx.compile(apply_rope) if enabled else apply_rope
+
+
+def quantize_dit(model: "DiffusionTransformer", bits: int = 8, group_size: int = 64, include_refiners: bool = True):
+    """Quantize the transformer-block Linear layers (attention q/k/v/out, FFN w1/w2/w3, adaLN) in place.
+    Embedders, final layers and pad tokens stay in their original dtype."""
+    prefixes = ("layers.",) + (("noise_refiner.", "context_refiner.") if include_refiners else ())
+
+    def pred(path, m):
+        return isinstance(m, nn.Linear) and path.startswith(prefixes) and m.weight.shape[-1] % group_size == 0
+
+    nn.quantize(model, group_size=group_size, bits=bits, class_predicate=pred)
+    return model

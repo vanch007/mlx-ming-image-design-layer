@@ -33,7 +33,8 @@ def main():
     prof = load_checkpoint_capabilities(a.model)
     t0 = time.time()
     gen = ImageGenerator(a.model, torch_dtype=dt, device=a.device, inference_profile=prof,
-                         scheduler_path=str(Path(a.model) / "scheduler"))
+                         scheduler_path=a.model, vision_dim=2560, mlp_state_dict={}, use_identity_mlp=True,
+                         text_encoder_norm=False)  # values from mlp/config.json
     gen = gen.to(a.device)
     print("loaded", round(time.time() - t0, 1), "s; sample_mode", gen.vae_sample_mode, flush=True)
     dev = torch.device(a.device)
