@@ -14,7 +14,9 @@ Flow (mirrors upstream infer.py -> BailingMM2.generate(image_gen=True, task='lay
 from __future__ import annotations
 
 import gc
+import resource
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,9 +48,19 @@ def build_llm_inputs(cfg, prompt_ids: np.ndarray, grid: np.ndarray, n_query: int
     return ids, gen_mask, labels_neg, full_grid
 
 
+def max_rss_gib() -> float:
+    """Process peak resident set size so far (macOS ru_maxrss is in bytes)."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**30
+
+
 class LayerDecomposePipeline:
     def __init__(self, model_dir: str | Path, llm_dtype=mx.bfloat16, expert_bits: int | None = None,
-                 dit_dtype=mx.bfloat16, low_memory: bool = True, dit_bits: int | None = None):
+                 dit_dtype=mx.bfloat16, low_memory: bool = True, dit_bits: int | None = None,
+                 free: bool = True):
+        """``free=True`` (default): every stage's models are dropped + gc + mx.clear_cache as soon as the
+        stage is done, and the DiT is only loaded after conditioning. ``free=False`` keeps the DiT / VAE cached."""
+        self.free = free
+        self.stage_mem: dict = {}   # stage -> {peak_gib, end_active_gib, seconds}
         self.model_dir = Path(model_dir)
         self.llm_dtype, self.expert_bits, self.dit_dtype = llm_dtype, expert_bits, dit_dtype
         self.low_memory = low_memory
@@ -57,53 +69,73 @@ class LayerDecomposePipeline:
         self._dit = None
         self._vae = None
 
+    @contextmanager
+    def stage(self, name: str):
+        """Per-stage MLX peak / end-of-stage active memory + wall time. On exit (if ``free``) runs gc + clear_cache
+        so cached buffers of the finished stage are released before the next one starts."""
+        gc.collect(); mx.clear_cache(); mx.reset_peak_memory()
+        t0 = time.time()
+        try:
+            yield
+        finally:
+            rec = {"peak_gib": round(mx.get_peak_memory() / 2**30, 2), "seconds": round(time.time() - t0, 2)}
+            if self.free:
+                gc.collect(); mx.clear_cache()
+            rec["end_active_gib"] = round(mx.get_active_memory() / 2**30, 2)
+            rec["rss_peak_so_far_gib"] = round(max_rss_gib(), 2)
+            self.stage_mem[name] = rec
+
     # ------------------------------------------------------------------ conditioning
     def condition(self, image, prompt: str, resolution: int = 512) -> Conditions:
         from .connector import load_connector, load_heads
-        from .mllm import load_mllm
+        from .mllm import load_mllm, t_scale_rope_index
         from .vision import load_image_encoder
 
         tm = {}
         t0 = time.time()
-        inp = self.processor(image, prompt, resolution)
-        enc = load_image_encoder(self.model_dir)
-        image_embeds = enc(mx.array(inp.pixel_values), inp.image_grid_thw)
-        mx.eval(image_embeds)
-        del enc
+        with self.stage("vision"):
+            inp = self.processor(image, prompt, resolution)
+            enc = load_image_encoder(self.model_dir)
+            image_embeds = enc(mx.array(inp.pixel_values), inp.image_grid_thw)
+            mx.eval(image_embeds)
+            del enc
         tm["vision_s"] = round(time.time() - t0, 2)
 
         t0 = time.time()
-        llm = load_mllm(self.model_dir, dtype=self.llm_dtype, expert_bits=self.expert_bits)
-        heads = load_heads(self.model_dir, dtype=mx.float32)
-        cfg = llm.cfg
-        ids, gen_mask, labels_neg, full_grid = build_llm_inputs(cfg, inp.input_ids, inp.image_grid_thw)
-        img_tok = ids == cfg.image_patch_token
-        emb = llm.word_embeddings(mx.array(np.clip(ids, 0, cfg.vocab_size - 1)))
-        vis = mx.concatenate([image_embeds.astype(mx.float32), heads.query_tokens.astype(mx.float32)]).astype(emb.dtype)
-        pos_img = np.nonzero(img_tok)[0]
-        emb = emb.at[mx.array(pos_img)].add(vis - emb[mx.array(pos_img)])  # masked_scatter
-        from .mllm import t_scale_rope_index
-        pos = t_scale_rope_index(cfg, ids, full_grid)
-        tm["llm_load_s"] = round(time.time() - t0, 2)
-        t0 = time.time()
-        hs = llm(emb[None], pos, mx.array(img_tok)[None, :, None], keep=(5, 12, 20))
-        mx.eval(hs)
-        tm["llm_forward_s"] = round(time.time() - t0, 2)
-        tm["llm_peak_gib"] = round(mx.get_peak_memory() / 2**30, 2)
-        del llm
-        gc.collect()
-        mx.clear_cache()
+        with self.stage("llm"):
+            llm = load_mllm(self.model_dir, dtype=self.llm_dtype, expert_bits=self.expert_bits)
+            heads = load_heads(self.model_dir, dtype=mx.float32)
+            cfg = llm.cfg
+            ids, gen_mask, labels_neg, full_grid = build_llm_inputs(cfg, inp.input_ids, inp.image_grid_thw)
+            img_tok = ids == cfg.image_patch_token
+            emb = llm.word_embeddings(mx.array(np.clip(ids, 0, cfg.vocab_size - 1)))
+            vis = mx.concatenate([image_embeds.astype(mx.float32), heads.query_tokens.astype(mx.float32)]).astype(emb.dtype)
+            pos_img = np.nonzero(img_tok)[0]
+            emb = emb.at[mx.array(pos_img)].add(vis - emb[mx.array(pos_img)])  # masked_scatter
+            pos = t_scale_rope_index(cfg, ids, full_grid)
+            tm["llm_load_s"] = round(time.time() - t0, 2)
+            t0 = time.time()
+            hs = llm(emb[None], pos, mx.array(img_tok)[None, :, None], keep=(5, 12, 20))
+            mx.eval(hs)
+            tm["llm_forward_s"] = round(time.time() - t0, 2)
+            tm["llm_peak_gib"] = round(mx.get_peak_memory() / 2**30, 2)
+            # keep only what the heads need, then drop the LLM + its activations
+            n_prompt = int(np.nonzero(labels_neg)[0].max()) + 1
+            h20 = hs[20][0].astype(mx.float32)
+            q_states = h20[mx.array(np.nonzero(gen_mask)[0])]
+            dv = [hs[j][0, :n_prompt].astype(mx.float32) for j in (5, 12, 20)]
+            mx.eval(q_states, *dv)
+            del llm, emb, vis, hs, h20, image_embeds
+            if self.free:
+                gc.collect(); mx.clear_cache()
 
         t0 = time.time()
-        n_prompt = int(np.nonzero(labels_neg)[0].max()) + 1
-        h20 = hs[20][0].astype(mx.float32)
-        q_states = h20[mx.array(np.nonzero(gen_mask)[0])]
-        dv = [hs[j][0, :n_prompt].astype(mx.float32) for j in (5, 12, 20)]
-        cap2 = heads.cap_feats_2(dv)
-        connector = load_connector(self.model_dir)  # FP32 default
-        cap = heads.cap_feats(q_states[None], connector)[0]
-        mx.eval(cap, cap2)
-        del connector
+        with self.stage("connector"):
+            cap2 = heads.cap_feats_2(dv)
+            connector = load_connector(self.model_dir)  # FP32 default
+            cap = heads.cap_feats(q_states[None], connector)[0]
+            mx.eval(cap, cap2)
+            del connector, heads, dv, q_states
         tm["connector_s"] = round(time.time() - t0, 2)
         return Conditions(cap, cap2, inp.ref_pixels, tuple(inp.gen_hw), tuple(inp.out_hw), tm)
 
@@ -133,16 +165,31 @@ class LayerDecomposePipeline:
         H, W = cond.gen_hw
         lh, lw = latent_hw(H, W)
         F = num_layers + 1
-        vae = self.vae()
-        ref_lat = vae.encode(mx.array(cond.ref_pixels)[None, :, None])[0]  # (C, 1, h, w)
-        dit = self.dit()
-        C = dit.cfg.in_channels if hasattr(dit, "cfg") else 16
-        lat = mx.array(noise).transpose(1, 0, 2, 3) if noise is not None else initial_noise(F, C, lh, lw, seed)
-        sched = load_schedule(self.model_dir, steps)
-        lat = denoise(dit, lat, sched, cond.cap_feats, cond.cap_feats_2, ref_lat, guidance_scale=cfg,
-                      model_dtype=self.dit_dtype, callback=callback)
-        mx.eval(lat)
-        pix = vae.decode_layers(lat.astype(mx.float32))  # (F, 4, H, W) in [-1, 1]
+        with self.stage("vae_encode"):
+            vae = self.vae()
+            ref_lat = vae.encode(mx.array(cond.ref_pixels)[None, :, None])[0]  # (C, 1, h, w)
+            mx.eval(ref_lat)
+            del vae
+            if self.free:
+                self._vae = None
+        with self.stage("dit"):
+            dit = self.dit()  # lazy: loaded only now, after conditioning has freed the LLM
+            C = dit.cfg.in_channels if hasattr(dit, "cfg") else 16
+            lat = mx.array(noise).transpose(1, 0, 2, 3) if noise is not None else initial_noise(F, C, lh, lw, seed)
+            sched = load_schedule(self.model_dir, steps)
+            lat = denoise(dit, lat, sched, cond.cap_feats, cond.cap_feats_2, ref_lat, guidance_scale=cfg,
+                          model_dtype=self.dit_dtype, callback=callback)
+            mx.eval(lat)
+            del dit
+            if self.free:
+                self._dit = None
+        with self.stage("vae_decode"):
+            vae = self.vae()
+            pix = vae.decode_layers(lat.astype(mx.float32))  # (F, 4, H, W) in [-1, 1]
+            mx.eval(pix)
+            del vae
+            if self.free:
+                self._vae = None
         arr = np.array(pix)
         imgs = []
         for f in range(arr.shape[0]):

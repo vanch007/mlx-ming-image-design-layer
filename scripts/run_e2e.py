@@ -12,7 +12,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from mlx_ming_image_layer.pipeline import LayerDecomposePipeline, save_layers
+from mlx_ming_image_layer.pipeline import LayerDecomposePipeline, max_rss_gib, save_layers
 from mlx_ming_image_layer.processor import parse_num_layers
 
 
@@ -34,6 +34,7 @@ ap.add_argument("--cfg", type=float, default=2.0)
 ap.add_argument("--expert-bits", type=int, default=None)
 ap.add_argument("--dit-bits", type=int, default=None, help="quantize DiT block linears (8 or 4)")
 ap.add_argument("--fast", action="store_true", help="DiT fused fast paths + compiled RoPE (opt-in)")
+ap.add_argument("--keep-models", action="store_true", help="do not free each stage's models (old behaviour)")
 ap.add_argument("--ref", default=None)
 ap.add_argument("--noise", default=None)
 ap.add_argument("--cond-only", action="store_true")
@@ -42,12 +43,13 @@ a = ap.parse_args()
 prompt = Path(a.prompt).read_text() if Path(a.prompt).is_file() else a.prompt
 n_layers = a.num_layers or parse_num_layers(prompt)
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-report = {"image": a.image, "num_layers": n_layers, "resolution": a.resolution, "seed": a.seed, "expert_bits": a.expert_bits, "dit_bits": a.dit_bits, "fast": a.fast}
+report = {"image": a.image, "num_layers": n_layers, "resolution": a.resolution, "seed": a.seed, "expert_bits": a.expert_bits, "dit_bits": a.dit_bits, "fast": a.fast, "free": not a.keep_models}
 if a.fast:
     from mlx_ming_image_layer import dit as _D
     _D.set_fast_paths(True)
     _D.set_compiled_rope(True)
-pipe = LayerDecomposePipeline(a.model, expert_bits=a.expert_bits, dit_bits=a.dit_bits)
+T_START = time.time()
+pipe = LayerDecomposePipeline(a.model, expert_bits=a.expert_bits, dit_bits=a.dit_bits, free=not a.keep_models)
 t0 = time.time()
 cond = pipe.condition(a.image, prompt, a.resolution)
 report["condition"] = dict(cond.timings, total_s=round(time.time() - t0, 2), gen_hw=list(cond.gen_hw))
@@ -58,7 +60,6 @@ if a.ref:
                              "cap_feats_2": cmp(R["cap_feats_2"][0], np.array(cond.cap_feats_2))}
 print(json.dumps(report, indent=1), flush=True)
 if not a.cond_only:
-    mx.reset_peak_memory()
     steps_t = []
     last = [time.time()]
     def cb(i, *args):
@@ -70,7 +71,10 @@ if not a.cond_only:
         imgs, lat = pipe.generate(cond, n_layers, seed=a.seed, steps=a.steps, cfg=a.cfg, noise=noise, callback=cb)
     except TypeError:
         imgs, lat = pipe.generate(cond, n_layers, seed=a.seed, steps=a.steps, cfg=a.cfg, noise=noise)
-    report["diffusion"] = {"total_s": round(time.time() - t0, 1), "step_s": steps_t, "peak_gib": round(mx.get_peak_memory() / 2**30, 2)}
+    report["diffusion"] = {"total_s": round(time.time() - t0, 1), "step_s": steps_t, "peak_gib": pipe.stage_mem["dit"]["peak_gib"]}
+    report["stage_mem"] = pipe.stage_mem
+    report["process_max_rss_gib"] = round(max_rss_gib(), 2)
+    report["total_wall_s"] = round(time.time() - T_START, 1)
     np.save(out / "latents.npy", lat)
     report["outputs"] = [str(p) for p in save_layers(imgs, out)]
 (out / "report.json").write_text(json.dumps(report, indent=1))
