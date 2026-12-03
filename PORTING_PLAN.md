@@ -139,17 +139,13 @@ timesteps 6.1e-5, sigmas 6e-8, final latents max|d| 1.43e-6 (ref absmax 6.13).
 * real weights, first 4 main layers (shards 1-2), 256px, 3+1 frames, 275 caption tokens (pad 13):
   FP32 full forward max 1.03e-4 (ref absmax 46.3); per-block cos 1.0.
   BF16 MLX vs FP32 torch: full cos 0.99998, blocks cos >= 0.99999.
-  Speed: torch CPU FP32 2.4 s vs MLX 0.6 s; MLX peak 6.2-6.4 GiB.
+  MLX peak 6.2-6.4 GiB.
 * Full 30-layer, real weights (all 9 shards), 256px, 3+1 frames, 275 cap tokens, CFG batch 2:
   FP32 MLX vs FP32 torch: full forward max 1.9e-4 (ref absmax 4.31), cos 0.99999999989; 34 blocks worst max 2.4e-3, min cos 0.9999999999998.
   BF16 MLX vs FP32 torch: full cos 0.99697 (max 0.53), blocks min cos 0.99997.
-  Speed: torch CPU FP32 19.6 s vs MLX FP32 8.7 s / BF16 4.3 s (first call).
 * BF16 load: 521/521 tensors, 11.5 GiB resident, load peak 13.6 GiB (was 33.8 before the eval fix).
-* BF16 per-step cost (CFG batch 2, 4 noisy + 1 ref frame, `scripts/bench_dit.py`):
-  512px 43.1 s/step (~8 min for 11 steps), peak 13.1 GiB; 1024px 421 s/step (single cold pass, ~77 min
-  for 11 steps), peak 17.4 GiB. Microbench shows this is throughput-bound (bf16 matmul 3.6-10 TFLOPS,
-  sdpa ~2.1 TFLOPS at L=5.4k); at 1024 the 20.5k-token attention dominates. Optimisation (quantised
-  linears, fewer CFG tokens, attention chunking) is future work.
+* BF16 DiT memory (CFG batch 2, 4 noisy + 1 ref frame): 512 px peak 13.1 GiB; 1024 px peak 17.4-19.8 GiB.
+  (Per-step wall times vary too much between sessions on this machine to cite.)
 
 **Connector + heads** (`connector.py`): Qwen2 bidirectional (no mask == upstream all-ones additive 4D mask
 with is_causal=False), embed_tokens not loaded; `ConditionHeads` = query_tokens, proj_in, proj_out,
@@ -160,7 +156,7 @@ Parity vs transformers Qwen2ForCausalLM (real weights, layers 22-27 + final norm
   (~6 GB FP32) - keep an FP32 option if BF16 drift shows in images.
 * Full 28 layers (real weights): FP32 connector hidden max 3.4e-3 (absmax 22.3), cap_feats max 0.116
   (absmax 1546), cos 1.0; BF16: connector cos 0.9915, cap_feats cos 0.9972 -> default the connector to FP32
-  (~6 GB, 0.18 s) unless image tests show BF16 is fine. Upstream on CUDA runs it under bf16 autocast.
+  (~6 GB) unless image tests show BF16 is fine. Upstream on CUDA runs it under bf16 autocast.
 
 ## 8d. Phase 3 results (verified on M3 Max 128 GB, MLX, 2026-12-04 +07)
 
@@ -179,44 +175,70 @@ runs/ref/xmas_noise_F7.npy`; MLX: BF16 DiT, FP32 connector, BF16 LLM, FP32 VAE):
   0.05-0.85 % of pixels differ by > 8 / 255).
 * Alpha: mask IoU (alpha > 0.5) min 0.940 / mean 0.982; mean |alpha diff| <= 0.0012 (max 74 / 255 on edges).
 * Re-run at HEAD gives bit-identical metrics to the 23:14 run (deterministic).
-* Side-by-side (top MLX, bottom upstream): `outputs/compare_xmas_phase3_mlx_vs_upstream.png`, metrics
-  `outputs/compare_xmas_phase3_mlx_vs_upstream.json`, `runs/compare_phase3*.log`.
-* Time / memory (`runs/e2e_phase3_inj.log`, `/usr/bin/time -l`): wall 697 s total; conditioning 9.4 s
-  (vision 1.9 s, LLM load 6.1 s, LLM forward 0.4 s, connector 0.9 s); diffusion 686.8 s for 11 steps
-  (49-84 s/step, 7 latent frames + ref, CFG batch 2); MLX peak 32.8 GiB during conditioning (BF16 LLM),
-  22.6 GiB during diffusion; process peak memory footprint 62.4 GiB (66,958,204,536 B; all models resident).
-  Upstream torch MPS BF16 on the same machine: 648.2 s denoise.
+* Side-by-side (top MLX, bottom upstream): `assets/compare_xmas_mlx_vs_upstream.png` (also
+  `outputs/compare_xmas_phase3_mlx_vs_upstream.png`).
+* Memory, models kept resident (`runs/e2e_phase3_inj.log`, `/usr/bin/time -l`): MLX peak 32.8 GiB
+  during conditioning (BF16 LLM), 22.6 GiB during diffusion (VAE + DiT overlap); process peak
+  memory footprint 62.4 GiB (66,958,204,536 B); process peak RSS 8.48 GiB (9,103,015,936 B).
+  (End-to-end wall times are not cited: they vary too much between sessions on this machine.)
 
-**DiT speed variants at 512 px** (`scripts/bench_dit_variants.py`, one CFG-batched forward, 4 noisy + 1 ref
-frame, random inputs, best of 2 timed runs after warm-up; cos vs the FP32 DiT output on the same inputs).
-Absolute s/step varies 20-40 % between sessions on this machine (thermal / background load: bf16 measured
-16.6, 19.6, 24.3 and 31.5 s/step in four sessions), so compare within a session:
+**DiT quality / memory variants at 512 px** (`scripts/bench_dit_variants.py`, one CFG-batched
+forward, 4 noisy + 1 ref frame, random inputs; cos vs the FP32 DiT output on the same inputs).
+Per-step wall times from this bench are omitted (20-40 % session variance).
 
-| variant | s/step (run A) | s/step (run B) | peak GiB | weights GiB | cos vs FP32 | rel-L2 vs FP32 |
-|---|---|---|---|---|---|---|
-| fp32 | 22.71 | 31.49 | 25.6 | 22.9 | 1 (ref) | 0 |
-| bf16 (default) | 16.56 | 19.62 | 13.1 | 11.5 | 0.99603 | 0.0895 |
-| rope_compiled | 17.75 | - | 13.1 | 11.5 | 0.99603 | 0.0895 |
-| fast (fused paths) | (46.5, machine slept) | 20.60 | 16.2 | 11.5 | 0.99603 | 0.0895 |
-| q8 (block linears) | 34.04 | - | 7.8 | 6.1 | 0.99509 | 0.0996 |
-| fast_q8 | 27.62 | - | 7.8 | 6.1 | 0.99509 | 0.0996 |
-| q4 | 27.86 | - | 4.9 | 3.4 | 0.84746 | 0.5351 |
+| variant | peak GiB | weights GiB | cos vs FP32 | rel-L2 vs FP32 |
+|---|---|---|---|---|
+| fp32 | 25.6 | 22.9 | 1 (ref) | 0 |
+| bf16 (default) | 13.1 | 11.5 | 0.99603 | 0.0895 |
+| rope_compiled | 13.1 | 11.5 | 0.99603 | 0.0895 |
+| fast (fused paths) | 16.2 | 11.5 | 0.99603 | 0.0895 |
+| q8 (block linears) | 7.8 | 6.1 | 0.99509 | 0.0996 |
+| fast_q8 | 7.8 | 6.1 | 0.99509 | 0.0996 |
+| q4 | 4.9 | 3.4 | 0.84746 | 0.5351 |
 
-Run A = `runs/bench_variants_512_vs_fp32.json`, run B = `runs/bench_variants_512_fast_vs_fp32.json`.
-1024 px (`runs/bench_variants_1024.json`, single cold pass): bf16 391.5 s/step, peak 19.8 GiB; q8 485.8 s/step,
-peak 14.4 GiB, cos vs bf16 0.99717.
-Conclusions: BF16 eager stays the default. rope_compiled / fast are numerically identical to BF16 but give
-no speed-up (fast costs +3 GiB). q8 halves DiT weights (6.1 GiB) at cos 0.9951 vs FP32 (BF16 itself is
-0.9960) but is slower per step (dequant cost; compute-bound); use it only when memory-bound. q4 is not usable
-(cos 0.85). The step cost is matmul / attention throughput bound; real speed-ups need fewer tokens or steps.
+1024 px (`runs/bench_variants_1024.json`): bf16 peak 19.8 GiB; q8 peak 14.4 GiB, cos vs bf16 0.99717.
+Conclusions: BF16 eager stays the default. rope_compiled / fast are numerically identical to BF16
+(fast costs +3 GiB). q8 halves DiT weights (6.1 GiB) at cos 0.9951 vs FP32 (BF16 itself is 0.9960);
+use it when memory-bound. q4 is not usable (cos 0.85).
 
-**Remaining gaps after Phase 3**
-* Seeded noise is not torch-compatible: parity runs inject upstream noise; `--seed` alone gives a different
-  (valid) sample.
-* Conditioning peak 32.8 GiB (BF16 LLM); 8-bit experts (`--expert-bits 8`) not yet measured end-to-end.
-  Models are not freed between stages (process footprint 62.4 GiB).
-* No e2e quality run yet for q8 DiT, FP32 DiT, 1024 px, or the bbox / rigging samples.
-* No MLX-format weight export / HF packaging yet (needs the user's go-ahead before any upload).
+## 8e. Phase 4 memory (stage freeing + 8-bit experts; verified 2026-12-04 +07)
+
+Default is now `free=True`: each stage drops its models, then `gc.collect()` + `mx.clear_cache()`.
+The DiT is loaded only after conditioning. `--keep-models` restores the old resident behaviour.
+Same 512 px christmas_poster e2e, injected upstream noise, vs upstream torch MPS BF16.
+Quality for (a) is bit-identical to Phase 3. Process RSS is `ru_maxrss` (bytes on macOS);
+"footprint" is `/usr/bin/time -l` peak memory footprint (includes Metal / unified memory).
+
+| run | LLM | DiT | process RSS | footprint | latent cos min/mean | RGBA PSNR min/mean | alpha IoU min/mean |
+|---|---|---|---|---|---|---|---|
+| Phase 3 (models kept) | BF16 | BF16 | 8.48 GiB | 62.4 GiB | 0.99918 / 0.99938 | 47.5 / 49.5 dB | 0.940 / 0.982 |
+| (a) free, BF16 default | BF16 | BF16 | 5.24 GiB | 34.2 GiB | 0.99918 / 0.99938 | 47.5 / 49.5 dB | 0.940 / 0.982 |
+| (b) free, `--expert-bits 8` | 8-bit experts | BF16 | 5.65 GiB | 26.5 GiB | 0.99911 / 0.99937 | 46.95 / 49.44 dB | 0.946 / 0.983 |
+| (c) free, experts 8 + `--dit-bits 8` | 8-bit experts | 8-bit | 5.24 GiB | 28.1 GiB | 0.99906 / 0.99926 | 46.97 / 48.86 dB | 0.939 / 0.980 |
+
+Per-stage MLX peak (GiB), with freeing:
+
+| stage | (a) BF16 | (b) experts 8 | (c) experts 8 + DiT 8 |
+|---|---|---|---|
+| vision | 4.26 | 4.26 | 4.26 |
+| llm | 32.79 | 20.93 | 20.93 |
+| connector | 5.44 | 5.44 | 5.44 |
+| vae_encode | 6.01 | 6.01 | 6.01 |
+| dit | 14.16 | 14.16 | 13.61 |
+| vae_decode | 11.14 | 11.14 | 11.14 |
+
+After each freed stage, MLX active memory is 0.00-0.14 GiB (conditions only). Conditioning vs
+upstream FP32: (a) cap_feats cos 0.99543 / cap_feats_2 0.99898; (b) and (c) 0.99576 / 0.99899.
+Recommended default: `free=True`, BF16 LLM + BF16 DiT, FP32 connector. Use `--expert-bits 8` when
+memory is tight (LLM peak 32.8 -> 20.9 GiB, footprint 34.2 -> 26.5 GiB, quality nearly unchanged).
+`--dit-bits 8` is optional and saves little DiT peak (14.16 -> 13.61 GiB) with a small quality drop.
+
+**Remaining gaps after Phase 4**
+* Seeded noise is not torch-compatible: parity runs inject upstream noise; `--seed` alone gives a
+  different (valid) sample.
+* No e2e quality run yet for FP32 DiT, 1024 px, or the bbox / rigging samples.
+* A pre-quantized 8-bit-experts weight pack was not exported (the loader already quantizes experts
+  on load with `--expert-bits 8` from the BF16 weights).
 
 ## 9. Open questions
 
@@ -230,5 +252,5 @@ no speed-up (fast costs +3 GiB). q8 halves DiT weights (6.1 GiB) at cos 0.9951 v
    special tokens beyond the shipped `tokenizer.json`.
 5. Prompt-enhancement (PE) uses a separate LLM (Ling-3.2-flash / Qwen3.8-27B) — out of scope; we
    accept pre-written prompts.
-6. Release naming (HF `vanch007/Ming-Image-0.2-Design-Layer-MLX-*`, GitHub repo) — **needs the
-   user's go-ahead before any upload**.
+6. Release naming (user approved 2026-12-04): GitHub `vanch007/mlx-ming-image-design-layer`,
+   HF `vanch007/Ming-Image-0.2-Design-Layer-mlx-bf16`.
