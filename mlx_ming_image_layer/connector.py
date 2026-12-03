@@ -159,7 +159,7 @@ def load_connector(model_dir: str | Path, dtype=mx.bfloat16, layer_ids: list[int
                 raise ValueError(f"shape mismatch {k}")
             batch.append((nk, sd[k].astype(dtype)))
         model.load_weights(batch, strict=False)
-        mx.eval(model.parameters())
+        mx.eval([v for _, v in batch])  # don't materialise the lazy random init of other layers
         loaded += [k for k, _ in batch]
         del sd
     missing = set(expected) - set(loaded)

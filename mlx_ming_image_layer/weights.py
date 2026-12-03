@@ -85,10 +85,14 @@ def load_dit_weights(model, transformer_dir: str | Path, dtype=mx.bfloat16, allo
                 raise ValueError(f"shape mismatch {k}: ckpt {v.shape} vs model {expected[k].shape}")
             batch.append((k, v.astype(dtype)))
         model.load_weights(batch, strict=False)
-        mx.eval(model.parameters())
+        # eval only this shard's tensors: evaluating model.parameters() here would materialise the
+        # still-lazy FP32 random init of every not-yet-loaded layer (~23 GB peak for the full DiT)
+        mx.eval([v for _, v in batch])
         loaded.update(k for k, _ in batch)
         del sd, batch
     missing = sorted(set(expected) - loaded)
     if missing and not allow_missing:
         raise ValueError(f"missing DiT weights: {missing[:10]} (n={len(missing)})")
+    if not missing:
+        mx.eval(model.parameters())
     return {"loaded": len(loaded), "expected": len(expected), "missing": missing, "skipped_shards": skipped_shards}
