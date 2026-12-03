@@ -51,3 +51,44 @@ def load_vae_weights(vae, vae_dir: str | Path, dtype=mx.float32, strict: bool = 
     vae.load_weights([(k, sd[k].astype(dtype)) for k in expected if k in sd], strict=strict)
     mx.eval(vae.parameters())
     return vae
+
+
+def load_dit_weights(model, transformer_dir: str | Path, dtype=mx.bfloat16, allow_missing: bool = False) -> dict:
+    """Stream the FP32 DiT shards one at a time, cast to ``dtype`` and load.
+
+    Peak extra memory ~ one FP32 shard (<= 3 GB). Keys are identical to upstream except that
+    layers beyond ``model.cfg.n_layers`` are ignored (lets tests build truncated models).
+    With ``allow_missing`` (download still in progress) absent shards are skipped and the
+    missing parameter names are reported instead of raising.
+    """
+    import json as _json
+
+    transformer_dir = Path(transformer_dir)
+    index = _json.loads((transformer_dir / "diffusion_pytorch_model.safetensors.index.json").read_text())["weight_map"]
+    expected = dict(tree_flatten(model.parameters()))
+    shards = sorted(set(index.values()))
+    loaded: set[str] = set()
+    skipped_shards = []
+    for shard in shards:
+        path = transformer_dir / shard
+        if not path.exists():
+            if allow_missing:
+                skipped_shards.append(shard)
+                continue
+            raise FileNotFoundError(path)
+        sd = mx.load(str(path))
+        batch = []
+        for k, v in sd.items():
+            if k not in expected:
+                continue  # e.g. layers beyond a truncated n_layers
+            if v.shape != expected[k].shape:
+                raise ValueError(f"shape mismatch {k}: ckpt {v.shape} vs model {expected[k].shape}")
+            batch.append((k, v.astype(dtype)))
+        model.load_weights(batch, strict=False)
+        mx.eval(model.parameters())
+        loaded.update(k for k, _ in batch)
+        del sd, batch
+    missing = sorted(set(expected) - loaded)
+    if missing and not allow_missing:
+        raise ValueError(f"missing DiT weights: {missing[:10]} (n={len(missing)})")
+    return {"loaded": len(loaded), "expected": len(expected), "missing": missing, "skipped_shards": skipped_shards}
