@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+build/
+dist/
+converted/
+runs/
+.hf_stage/
+*.safetensors
+.DS_Store
+.ai_project.md
+.ai_memory.md

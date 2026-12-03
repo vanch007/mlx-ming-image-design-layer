@@ -1,0 +1,129 @@
+# PORTING_PLAN — Ming-Image-0.2-Design-Layer → pure MLX
+
+Target: `inclusionAI/Ming-Image-0.2-Design-Layer` (MIT, HF commit `8cee63bf…`), editable RGBA
+layer decomposition (`--task layer-decompose`). Reference code: `github.com/inclusionAI/Ming-Image`
+(Apache-2.0, studied at commit `041945f5`, 2026-12-02 +08). Runtime: MLX + numpy + safetensors +
+tokenizers + Pillow only. `torch` / `diffusers` / `transformers` are **parity-time only**
+(`[parity]` extra), never imported by `mlx_ming_image_layer`.
+
+## 1. What the checkpoint actually contains (verified from the downloaded configs / indices)
+
+| folder | class | size on disk | dtype | notes |
+|---|---|---|---|---|
+| `mllm/` | `BailingMM2NativeForConditionalGeneration` | 34.00 GB (7 shards, 15 283 tensors) | BF16 | BailingMoeV2 LLM (20 layers, hidden 2048, 16 q / 4 kv heads, head_dim 128, partial RoPE 0.5, `video_rope` θ=600000, layer 0 dense (5120), layers 1–19 MoE: 256 experts × 512, top-8, 1 shared expert, sigmoid scores + `expert_bias`, group-limited routing n_group=8/topk_group=4, routed_scaling 2.5, **MultiRouter**: `gate` + `image_gate` + `audio_gate` per layer) + Qwen2.5-ViT vision tower (32 blocks, 1280, window 112, full-attn blocks 7/15/23/31, patch 14, merge 2, out 8192) + `linear_proj` (2-layer MLP, vision→LLM) + `lm_head` |
+| `transformer/` | `DiffusionTransformer` | 24.62 GB (9 shards, 521 tensors) | **FP32** (6.15 B params) | Z-Image/Lumina-style single-stream DiT: dim 3840, 30 layers, 30 heads, 2 noise-refiner + 2 context-refiner blocks, qk RMSNorm, 3-axis RoPE (axes 32/48/48, θ=256), `cap_feat_dim` 2560, patch 2 (`all_x_embedder.2-1`), **`alignment_padding_mode: learned`** (`x_pad_token`, `cap_pad_token`), **`multi_frame_output: true`** |
+| `connector/` | `Qwen2ForCausalLM` | 6.17 GB (2 shards, 338 tensors) | **FP32** (1.54 B) | Qwen2-1.5B (28 layers, 1536, 12 q / 2 kv heads). Upstream sets `is_causal = False` on every layer → **bidirectional**. `embed_tokens` unused. |
+| `mlp/` | (no class) | 125 MB | FP32 | `query_tokens_dict.16x16` (256×2048), `proj_in` 2048→1536, `proj_out` 1536→2560, `proj_directvlm` = RMSNorm(6144)+Linear 6144→3840 (hidden states of LLM layers 5/12/20 concatenated) |
+| `vae/` | `AutoencoderKLQwenImage` | 254 MB | BF16 (126.9 M) | base 96, mult [1,2,4,4], z 16, temporal_downsample [F,T,T], **input_channels 4 (RGBA)**, `scaling_factor 8.0064`, `shift 0`, no latents_mean/std |
+| `scheduler/` | `FlowMatchEulerDiscreteScheduler` | — | — | shift 6.0, static; pipeline additionally sets `mu` via `calculate_shift` and `sigma_min = 0` |
+
+Total download: 65 192 509 760 bytes (60.72 GiB), 41 files.
+
+## 2. Layer-decompose data flow (upstream, verified in code)
+
+1. Input image → `RGBA`, resized to a bucket (512 or 1024 working res, aspect kept), `(x/255 − 0.5)·2`.
+2. **VAE encode** (posterior **mode**, `vae_sample_mode='argmax'`) → `(z − 0) · 8.0064` → reference latent (1 frame).
+3. The same image (RGB, 451 584 px fixed by `preprocessor_config`) → Qwen2.5-ViT → `linear_proj` → spliced into the LLM prompt at `<image>` tokens.
+4. LLM (BailingMoeV2, image tokens + 256 learned query tokens routed by `image_gate`, text by `gate`) → (a) last-layer states at the query tokens → `proj_in` → bidirectional Qwen2 connector → `proj_out` → `cap_feats` (256×2560); (b) layers 5/12/20 at prompt positions → `proj_directvlm` → `cap_feats_2` (n×3840).
+5. DiT, per denoising step (12 steps, CFG 2.0; negative = **zeroed** condition embeds, same reference latent):
+   noisy latents for **N+1 frames** (`num_frames_per_prompt = num_layers + 1`) are concatenated with the reference latent **along the frame axis**, patchified (f-patch 1, 2×2), image tokens get RoPE ids starting at `t = cap_len_padded + 1`; caption = `cap_embedder(cap_feats) ++ cap_feats_2`, padded to a multiple of 32 with the **learned** `cap_pad_token` (pad tokens attend; RoPE id (0,0,0) for image pads); output is sliced back to the first N+1 frames and negated (flow sign).
+6. Frames are moved to the batch axis and **each frame is VAE-decoded independently as a T=1 clip** (`latents.chunk(num_frames, dim=2) → cat(dim=0)`), then clamped to [−1,1] → RGBA PNGs. Output 0 is skipped by `infer.py` (`skip_first` for layer-decompose); the remaining N are the layers.
+
+## 3. Surprises vs. the brief / prior art
+
+* **The DiT and connector ship in FP32** (24.6 GB + 6.2 GB), not BF16. The 60.7 GiB download is ~44 GiB after a BF16 conversion.
+* **Learned alignment padding** (Design-Layer) vs zero-masked padding (Design / 0.1-Design). Pad tokens are real tokens: they carry `x_pad_token`/`cap_pad_token`, are attended to, and change results — the "drop the padding" trick used by existing Design ports is **not exact** here.
+* **Reference image enters the DiT as an extra frame**, not via channel concat or a separate stream.
+* **Multi-layer RGBA decode is per-frame**: upstream never runs the VAE temporally across layers; each layer is a T=1 clip. We still implement the full causal-3D VAE (feat_cache streaming, temporal down/up-sampling) so encode/decode of T>1 is exact, and expose `decode_layers()` matching upstream's per-frame batching.
+* **MultiRouter**: three routers per MoE layer. Text-to-image ports can drop `audio_gate`; we must keep `image_gate` (vision tokens *and* the learned query tokens use it).
+* **Vision tower is required** for this task (unlike text-to-image ports which drop it).
+* **Prior art on disk**: `~/mflux-pr736/src/mflux/models/ming_image/` (mflux PR #765, Ming-Image-0.1-*Design*, text-to-image) already has MLX `LingMoeEncoder` (video_rope, group routing, SwitchGLU), the Qwen2 connector, `MingHeads`, and the Z-Image-style DiT — but with zero-masked padding semantics, single frame, no vision tower, no reference latent, and a VAE that collapses 3D convs to single-frame. HF also has `amarck/Ming-Image-0.2-Design-MLX` (README only cached locally; text-to-image, Design not Layer, VAE decoder only). Both are useful cross-checks; we port independently, pure MLX, without a runtime dependency on mflux.
+* Upstream requires `diffusers==0.36` APIs (`AutoencoderMixin`); the `0.33` installed in other local venvs can't import the reference VAE, so this repo's `.venv` carries its own parity extra.
+
+## 4. Port order
+
+| # | component | reuse | parity gate |
+|---|---|---|---|
+| 1 | **VAE (done — see §8)**: full encoder + decoder, causal 3D, feat_cache, RGBA | own code (mflux qwen_vae lacks temporal cache) | latents & pixels vs upstream torch FP32, image and 5-frame clips; RGBA round-trip PSNR |
+| 2 | Scheduler (FlowMatch Euler, shift 6, dynamic `mu` from `calculate_shift`, `sigma_min=0`) + seeded noise matching `torch.manual_seed` (CPU generator) | numpy port of diffusers formulas | exact sigmas/timesteps; noise |Δ| < 1e-6 (needs a torch-compatible Philox/MT draw, or ship reference noise for tests) |
+| 3 | DiT (`transformer/`) with learned padding, multi-frame + reference frame, RoPE 3-axis | mflux `MingTransformer` / z_image blocks as a cross-check | step-0 velocity cos ≥ 0.9995 vs torch FP32 on identical inputs at 512 bucket, N=2 layers |
+| 4 | `mlp/` heads + Qwen2 connector (bidirectional) | mlx-lm `qwen2` structure, non-causal mask | cos ≥ 0.9999 |
+| 5 | BailingMoeV2 LLM w/ MultiRouter, video_rope, hidden-state taps 5/12/20 | mlx-lm `bailing_moe` (sigmoid + n_group routing, partial rotary, qk-norm), our `SwitchGLU` from `mlx-qwen-audio-jev` | per-layer hidden cos vs torch; routing agreement (expect tie flips on query tokens) |
+| 6 | Qwen2.5-ViT + `linear_proj` + BailingMM2 image processor (fixed 451 584 px, CLIP mean/std, 2×2 merge, `<image>` placeholder expansion, 3D rope index) | mlx-vlm `qwen2_5_vl/vision.py` (window attention, full-attn idx) | patch embeds & merged tokens cos ≥ 0.9999 |
+| 7 | Tokenizer + chat template + layer prompt (`Decompose this image into N layers.` / rigging / bbox prompts), `parse_num_layers` | `tokenizers` only | token ids exact |
+| 8 | Pipeline + CLI (`mlx-ming-layer --input-image … --prompt … --resolution 512|1024 --steps 12 --cfg 2.0 --seed 42`), output N RGBA PNGs | — | end-to-end vs upstream on MPS at 512, visual + alpha IoU |
+| 9 | Converter (`convert.py`: FP32→BF16, key remap, optional quant) + HF release staging | jev `stream_convert_hf_repo` pattern | reload & re-run parity |
+
+## 5. Weight-key mapping approach
+
+* Module trees mirror upstream names so most keys pass through; the converter only (a) transposes
+  conv kernels to MLX layout (Conv3d `O,I,kT,kH,kW → O,kT,kH,kW,I`, Conv2d `O,I,kH,kW → O,kH,kW,I`),
+  (b) flattens RMS `gamma` `(C,1,1[,1]) → (C,)`, (c) strips prefixes (`model.model.` for the LLM,
+  `model.` for the connector), (d) stacks per-expert `experts.{e}.{gate,up,down}_proj.weight` into
+  `switch_mlp.{gate,up,down}_proj.weight` `(256, out, in)` for `SwitchGLU`, (e) splits the fused
+  `query_key_value` only if needed (keep fused for speed), (f) maps `query_tokens_dict.16x16 → query_tokens`,
+  (g) drops `audio_gate.*`, `lm_head`, connector `embed_tokens`.
+* Loader is strict: every expected parameter must be present with the expected shape (already the
+  case for the VAE: 194/194 tensors, zero missing/unexpected).
+* Converted layout: `converted/<variant>/{mllm,connector,mlp,transformer,vae}/*.safetensors` + configs,
+  sharded ≤ 5 GB, BF16 unless quantized.
+
+## 6. Parity strategy
+
+* Reference = upstream PyTorch modules imported from a local checkout of `inclusionAI/Ming-Image`
+  (dev-only, `scripts/*_parity.py --ref-repo /tmp/ming-image-ref`), loaded from the same files.
+* Run reference in **FP32 on CPU** for small shapes (exact baseline), **FP32/BF16 on MPS** for 512-bucket
+  end-to-end. `transformer-engine` is pinned in upstream `requirements.txt`, but both imports
+  (`qwen2_5_vit.py`, `modeling_bailing_moe_v2.py`) are wrapped in `try/except` with a native RMSNorm
+  fallback, flash-attn is optional and the CLI default is eager attention — so MPS/CPU is feasible. The full upstream pipeline needs
+  ~65 GB in BF16 on MPS (DiT 12 GB + MLLM 34 GB + connector 3 GB + activations) — fits 128 GB, but
+  run components one at a time to keep headroom.
+* Feed identical inputs per component (dump tensors to `.npz` from the reference, replay in MLX);
+  metrics: max/mean abs, cosine, PSNR. Gates listed in §4.
+* Regression tests in `tests/` run without torch (zero-torch import guard test) and skip when weights
+  are absent.
+
+## 7. Quantization strategy
+
+* **Routed experts** (19 layers × 256 × 3 × 2048×512 ≈ 15.3 B params, ~95 % of the LLM): 8-bit
+  affine g64 by default via `QuantizedSwitchLinear` / `mx.gather_qmm`; 4-bit as an option, gated by
+  hidden-state cosine and layer-mask quality (text rendering in layers is the sensitive part).
+* **Kept BF16**: all routers (`gate`, `image_gate` + `expert_bias` in FP32), RMSNorms, embeddings,
+  `query_tokens`, `proj_*` heads, `linear_proj`, vision tower, VAE.
+* **Connector**: BF16 (1.3 B without embeddings); 8-bit optional.
+* **DiT**: ship BF16 (converted from FP32) as the reference variant; evaluate 8-bit linear layers
+  (attention/FFN only; adaLN, embedders, final layer, pad tokens BF16). Prior art on the Design
+  model (amarck README) reports no speed-up and quality loss for 8/4-bit DiT on M5 Max; we re-measure on M3 Max
+  where bandwidth is lower and multi-frame sequences are 3–8× longer.
+
+## 8. Memory budget (M3 Max, 128 GB unified) — weight sizes are estimates from parameter counts
+
+| component | BF16 | 8-bit experts / 8-bit DiT |
+|---|---|---|
+| LLM (BailingMoeV2) | ~32.7 GB | ~17.5 GB (experts 8-bit) / ~9.5 GB (4-bit) |
+| Vision tower + linear_proj | TBD (measure from shard 1/7) | same |
+| Connector (no embeddings) | ~2.6 GB | 2.6 GB / 1.4 GB |
+| mlp heads | 0.06 GB | 0.06 GB |
+| DiT | 12.3 GB | ~6.6 GB |
+| VAE | 0.25 GB | 0.25 GB |
+
+Sequencing: encode condition (MLLM+connector) → free → load DiT; peak ≈ max(LLM stage, DiT stage) +
+activations. DiT tokens at the 1024 bucket: 4 096 per frame × (N+1 layers + 1 ref) — e.g. N=6 →
+32 768 image tokens (+ caption), doubled by CFG 2.0 batch → plan for chunked CFG (run cond/uncond
+sequentially) and `mx.fast.scaled_dot_product_attention`. VAE: measured peak 7.0 GiB FP32 /
+3.6 GiB BF16 for a 512² encode+decode (incl. a 5-frame clip).
+
+## 9. Open questions
+
+1. Seeded-noise parity with `torch.manual_seed` without torch at runtime (implement MT19937→Box–Muller
+   like torch CPU `randn`, or accept seed-incompatibility and document it).
+2. Is BF16 DiT good enough vs the FP32 checkpoint for alpha edges? (FP32 DiT = 24.6 GB is still
+   affordable on 128 GB.)
+3. Whether `cfg_truncation` / `cfg_normalization` are non-default for layer-decompose in the CLI
+   (profile says steps 12, cfg 2.0; verify `infer.py` passes nothing else).
+4. Bbox prompts (`0–999 xyxy`) and rigging prompts need only the tokenizer — confirm no extra
+   special tokens beyond the shipped `tokenizer.json`.
+5. Prompt-enhancement (PE) uses a separate LLM (Ling-3.2-flash / Qwen3.8-27B) — out of scope; we
+   accept pre-written prompts.
+6. Release naming (HF `vanch007/Ming-Image-0.2-Design-Layer-MLX-*`, GitHub repo) — **needs the
+   user's go-ahead before any upload**.

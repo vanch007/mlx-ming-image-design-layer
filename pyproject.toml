@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-ming-image-design-layer"
+version = "0.0.1"
+description = "Pure Apple Silicon MLX port of inclusionAI/Ming-Image-0.2-Design-Layer (editable RGBA layer decomposition)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "mlx>=0.31.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.0",
+    "tokenizers>=0.20.0",
+    "huggingface-hub>=0.25.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+# Dev/test-time only: used to run the upstream PyTorch reference for parity checks.
+parity = [
+    "torch",
+    "diffusers==0.36.0",
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["mlx_ming_image_layer*"]
