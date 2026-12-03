@@ -129,6 +129,20 @@ class Attention(nn.Module):
 
     def __call__(self, x, cos, sin):
         b, l, _ = x.shape
+        if _FAST[0] and self.norm_q is not None:
+            if getattr(self, "_wqkv", None) is None or self._wqkv_src is not self.to_q.weight:
+                self._fuse_qkv()
+            if self._wqkv is not False:
+                qkv = x @ self._wqkv.T
+                q, k, v = mx.split(qkv.reshape(b, l, 3, self.n_heads, self.head_dim), 3, axis=2)
+                q, k, v = q.squeeze(2), k.squeeze(2), v.squeeze(2)
+            else:
+                q = self.to_q(x).reshape(b, l, self.n_heads, self.head_dim)
+                k = self.to_k(x).reshape(b, l, self.n_heads, self.head_dim)
+                v = self.to_v(x).reshape(b, l, self.n_heads, self.head_dim)
+            q, k = _qk_prep(q, k, self.norm_q.weight, self.norm_k.weight, cos, sin)
+            o = mx.fast.scaled_dot_product_attention(q, k, v.transpose(0, 2, 1, 3), scale=self.head_dim**-0.5)
+            return self.to_out[0](o.transpose(0, 2, 1, 3).reshape(b, l, -1))
         q = self.to_q(x).reshape(b, l, self.n_heads, self.head_dim)
         k = self.to_k(x).reshape(b, l, self.n_heads, self.head_dim)
         v = self.to_v(x).reshape(b, l, self.n_heads, self.head_dim)
@@ -140,6 +154,15 @@ class Attention(nn.Module):
         o = mx.fast.scaled_dot_product_attention(q, k, v.transpose(0, 2, 1, 3), scale=self.head_dim**-0.5)
         return self.to_out[0](o.transpose(0, 2, 1, 3).reshape(b, l, -1))
 
+    def _fuse_qkv(self):
+        """Concatenate q/k/v weights once (plain Linear only; quantized layers keep separate matmuls)."""
+        self._wqkv_src = self.to_q.weight
+        if all(type(m) is nn.Linear for m in (self.to_q, self.to_k, self.to_v)):
+            self._wqkv = mx.concatenate([self.to_q.weight, self.to_k.weight, self.to_v.weight], 0)
+            mx.eval(self._wqkv)
+        else:
+            self._wqkv = False
+
 
 class FeedForward(nn.Module):
     def __init__(self, dim: int, hidden: int):
@@ -149,6 +172,8 @@ class FeedForward(nn.Module):
         self.w3 = nn.Linear(dim, hidden, bias=False)
 
     def __call__(self, x):
+        if _FAST[0]:
+            return self.w2(_swiglu(self.w1(x), self.w3(x)))
         return self.w2(nn.silu(self.w1(x)) * self.w3(x))
 
 
@@ -170,6 +195,12 @@ class TransformerBlock(nn.Module):
         if self.modulation:
             mod = self.adaLN_modulation[0](adaln)[:, None]
             scale_msa, gate_msa, scale_mlp, gate_mlp = mx.split(mod, 4, axis=-1)
+            if _FAST[0]:
+                eps = self.attention_norm1.eps
+                a = self.attention(_mod_norm(x, self.attention_norm1.weight, scale_msa, eps), cos, sin)
+                x = _gate_res(x, gate_msa, a, self.attention_norm2.weight, eps)
+                f = self.feed_forward(_mod_norm(x, self.ffn_norm1.weight, scale_mlp, eps))
+                return _gate_res(x, gate_mlp, f, self.ffn_norm2.weight, eps)
             gate_msa, gate_mlp = mx.tanh(gate_msa), mx.tanh(gate_mlp)
             a = self.attention(self.attention_norm1(x) * (1.0 + scale_msa), cos, sin)
             x = x + gate_msa * self.attention_norm2(a)
@@ -352,3 +383,34 @@ def quantize_dit(model: "DiffusionTransformer", bits: int = 8, group_size: int =
 
     nn.quantize(model, group_size=group_size, bits=bits, class_predicate=pred)
     return model
+
+
+# fused elementwise paths (mx.compile); same math as the eager code above
+_FAST = [False]
+
+
+def set_fast_paths(enabled: bool = True):
+    """Fused q/k/v matmul + mx.compile'd qk-norm/RoPE, modulated norms, gated residuals and SwiGLU."""
+    _FAST[0] = enabled
+
+
+@mx.compile
+def _qk_prep(q, k, wq, wk, cos, sin):
+    q = mx.fast.rms_norm(q, wq.astype(q.dtype), 1e-5)
+    k = mx.fast.rms_norm(k, wk.astype(k.dtype), 1e-5)
+    return apply_rope(q, cos, sin).transpose(0, 2, 1, 3), apply_rope(k, cos, sin).transpose(0, 2, 1, 3)
+
+
+@mx.compile
+def _mod_norm(x, w, scale, eps):
+    return mx.fast.rms_norm(x, w.astype(x.dtype), eps) * (1.0 + scale)
+
+
+@mx.compile
+def _gate_res(x, gate, y, w, eps):
+    return x + mx.tanh(gate) * mx.fast.rms_norm(y, w.astype(y.dtype), eps)
+
+
+@mx.compile
+def _swiglu(a, b):
+    return nn.silu(a) * b

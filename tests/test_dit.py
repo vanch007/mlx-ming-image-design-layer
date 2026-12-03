@@ -64,3 +64,32 @@ def test_loader_streams_and_reports_missing():
     m, rep = load_dit(MODEL, n_layers=2, allow_missing=True)
     assert rep["loaded"] == rep["expected"] and not rep["missing"]
     assert m.layers[0].attention.to_q.weight.dtype == mx.bfloat16
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_fast_paths_match_eager(dtype):
+    from mlx_ming_image_layer import dit as D
+    mx.random.seed(3)
+    m = DiffusionTransformer(DiTConfig(**TINY))
+    m.set_dtype(dtype)
+    inp = (mx.random.normal((2, 16, 3, 10, 10)).astype(dtype), mx.array([0.3, 0.3]),
+           mx.random.normal((2, 7, 64)).astype(dtype), mx.random.normal((2, 5, 256)).astype(dtype),
+           mx.random.normal((2, 16, 1, 10, 10)).astype(dtype))
+    try:
+        D.set_fast_paths(False); a = np.array(m(*inp).astype(mx.float32))
+        D.set_fast_paths(True); b = np.array(m(*inp).astype(mx.float32))
+    finally:
+        D.set_fast_paths(False)
+    tol = 1e-5 if dtype == mx.float32 else 3e-2
+    assert np.abs(a - b).max() / np.abs(a).max() < tol
+
+
+def test_quantize_dit_targets_block_linears():
+    from mlx_ming_image_layer import dit as D
+    import mlx.nn as nn
+    m = DiffusionTransformer(DiTConfig(**TINY))
+    D.quantize_dit(m, bits=8)
+    assert isinstance(m.layers[0].attention.to_q, nn.QuantizedLinear)
+    assert isinstance(m.layers[0].feed_forward.w1, nn.QuantizedLinear)  # w2 in=682 here (not %64); 10240 on real weights
+    assert type(m.all_x_embedder["2-1"]) is nn.Linear
+    assert type(m.cap_embedder[1]) is nn.Linear

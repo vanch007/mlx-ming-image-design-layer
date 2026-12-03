@@ -30,9 +30,11 @@ res = {}
 base_out = {}
 for v in a.variants.split(","):
     D.set_compiled_rope(v == "rope_compiled")
+    D.set_fast_paths(v.startswith("fast"))
     m, _ = D.load_dit(a.model, dtype=mx.bfloat16)
-    if v.startswith("q"):
-        D.quantize_dit(m, bits=int(v[1:]))
+    qb = v.split("_")[-1]
+    if qb in ("q8", "q4"):
+        D.quantize_dit(m, bits=int(qb[1:]))
         mx.eval(m.parameters())
     wgib = mx.get_active_memory() / 2**30
     for px in a.px:
