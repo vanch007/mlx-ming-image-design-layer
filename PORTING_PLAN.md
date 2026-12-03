@@ -124,6 +124,33 @@ sequentially) and `mx.fast.scaled_dot_product_attention`. VAE: measured peak 7.0
 | RGBA round-trip, 512², FP32 (real artwork + synthetic alpha) | opaque-region RGB 32.6 dB; alpha 24.2 dB; RGB under alpha=0 is not preserved (expected for an RGBA VAE: hidden colour is undefined) |
 | speed / memory, 512² encode+decode | FP32 1.34 s + 0.40 s, peak 7.0 GiB; BF16 0.67 s + 0.25 s, peak 3.6 GiB (first-call timings, include compile) |
 
+## 8c. Phase 2 results (verified on M3 Max, 2026-12-03 +07)
+
+**Scheduler / sampling** (`scheduler.py`, `sampling.py`): effective schedule = static shift 6,
+`sigma = 6t/(1+5t)`, t = linspace(1,0,12) + trailing 0 (the `use_dynamic_shifting` flag set by upstream
+has no effect on the result; identical at 512/1024/2048). Last step dt=0 -> skipped (bit-identical).
+CFG `pos + g*(pos-neg)`, negative = zeroed cap_feats & cap_feats_2, same ref latent; Euler in fp32.
+Runtime noise: `mx.random` with fixed seed; parity injects torch noise.
+Parity vs upstream `ImageGenerationPipeline` (stub DiT, 256px, 4 frames, 12 steps, CFG 2):
+timesteps 6.1e-5, sigmas 6e-8, final latents max|d| 1.43e-6 (ref absmax 6.13).
+
+**DiT** (`dit.py`, `weights.load_dit_weights` streaming FP32->BF16):
+* tiny random-init, FP32, CFG batch 2 + ref frame, with/without learned padding: max |d| <= 3.1e-5, cos 1.0.
+* real weights, first 4 main layers (shards 1-2), 256px, 3+1 frames, 275 caption tokens (pad 13):
+  FP32 full forward max 1.03e-4 (ref absmax 46.3); per-block cos 1.0.
+  BF16 MLX vs FP32 torch: full cos 0.99998, blocks cos >= 0.99999.
+  Speed: torch CPU FP32 2.4 s vs MLX 0.6 s; MLX peak 6.2-6.4 GiB.
+* Full 30-layer parity: pending transformer shards 3-9.
+
+**Connector + heads** (`connector.py`): Qwen2 bidirectional (no mask == upstream all-ones additive 4D mask
+with is_causal=False), embed_tokens not loaded; `ConditionHeads` = query_tokens, proj_in, proj_out,
+proj_directvlm (RMSNorm 6144 eps 1e-5 + Linear->3840). Note LLM `hidden_states[20]` is the final-norm output.
+Parity vs transformers Qwen2ForCausalLM (real weights, layers 22-27 + final norm; shard 1 still downloading):
+* FP32: connector hidden max 4.9e-4 (absmax 23.2), cap_feats max 1.1e-2 (absmax 1346), cap_feats_2 max 2.1e-5; cos 1.0.
+* BF16: connector cos 0.99934, cap_feats cos 0.99988, cap_feats_2 cos 0.99999. Connector is only 1.5B
+  (~6 GB FP32) - keep an FP32 option if BF16 drift shows in images.
+* Full 28-layer parity: pending connector shard 1.
+
 ## 9. Open questions
 
 1. Seeded-noise parity with `torch.manual_seed` without torch at runtime (implement MT19937→Box–Muller
