@@ -113,6 +113,17 @@ activations. DiT tokens at the 1024 bucket: 4 096 per frame × (N+1 layers + 1 r
 sequentially) and `mx.fast.scaled_dot_product_attention`. VAE: measured peak 7.0 GiB FP32 /
 3.6 GiB BF16 for a 512² encode+decode (incl. a 5-frame clip).
 
+## 8b. VAE results so far (M3 Max, MLX 0.32.5, torch 2.15.0 + diffusers 0.36.0 reference)
+
+| check | result |
+|---|---|
+| strict weight load | 194/194 tensors, 0 missing / 0 unexpected, 126.9 M params (BF16 on disk) |
+| parity vs upstream torch, FP32, CPU, 256², 1 frame | latents max\|Δ\| 1.1e-5 (cos 1.0000000), pixels max\|Δ\| 2.3e-5 |
+| parity, FP32, CPU, 128², **5 frames** (causal cache + temporal down/up-sample) | latents max\|Δ\| 8.3e-6, pixels max\|Δ\| 1.5e-5 |
+| parity, FP32, torch on MPS, 512², 1 frame | latents max\|Δ\| 3.4e-5, pixels max\|Δ\| 2.8e-5 |
+| RGBA round-trip, 512², FP32 (real artwork + synthetic alpha) | opaque-region RGB 32.6 dB; alpha 24.2 dB; RGB under alpha=0 is not preserved (expected for an RGBA VAE: hidden colour is undefined) |
+| speed / memory, 512² encode+decode | FP32 1.34 s + 0.40 s, peak 7.0 GiB; BF16 0.67 s + 0.25 s, peak 3.6 GiB (first-call timings, include compile) |
+
 ## 9. Open questions
 
 1. Seeded-noise parity with `torch.manual_seed` without torch at runtime (implement MT19937→Box–Muller
