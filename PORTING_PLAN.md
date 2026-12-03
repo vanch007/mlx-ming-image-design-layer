@@ -140,7 +140,16 @@ timesteps 6.1e-5, sigmas 6e-8, final latents max|d| 1.43e-6 (ref absmax 6.13).
   FP32 full forward max 1.03e-4 (ref absmax 46.3); per-block cos 1.0.
   BF16 MLX vs FP32 torch: full cos 0.99998, blocks cos >= 0.99999.
   Speed: torch CPU FP32 2.4 s vs MLX 0.6 s; MLX peak 6.2-6.4 GiB.
-* Full 30-layer parity: pending transformer shards 3-9.
+* Full 30-layer, real weights (all 9 shards), 256px, 3+1 frames, 275 cap tokens, CFG batch 2:
+  FP32 MLX vs FP32 torch: full forward max 1.9e-4 (ref absmax 4.31), cos 0.99999999989; 34 blocks worst max 2.4e-3, min cos 0.9999999999998.
+  BF16 MLX vs FP32 torch: full cos 0.99697 (max 0.53), blocks min cos 0.99997.
+  Speed: torch CPU FP32 19.6 s vs MLX FP32 8.7 s / BF16 4.3 s (first call).
+* BF16 load: 521/521 tensors, 11.5 GiB resident, load peak 13.6 GiB (was 33.8 before the eval fix).
+* BF16 per-step cost (CFG batch 2, 4 noisy + 1 ref frame, `scripts/bench_dit.py`):
+  512px 43.1 s/step (~8 min for 11 steps), peak 13.1 GiB; 1024px 421 s/step (single cold pass, ~77 min
+  for 11 steps), peak 17.4 GiB. Microbench shows this is throughput-bound (bf16 matmul 3.6-10 TFLOPS,
+  sdpa ~2.1 TFLOPS at L=5.4k); at 1024 the 20.5k-token attention dominates. Optimisation (quantised
+  linears, fewer CFG tokens, attention chunking) is future work.
 
 **Connector + heads** (`connector.py`): Qwen2 bidirectional (no mask == upstream all-ones additive 4D mask
 with is_causal=False), embed_tokens not loaded; `ConditionHeads` = query_tokens, proj_in, proj_out,
@@ -149,7 +158,9 @@ Parity vs transformers Qwen2ForCausalLM (real weights, layers 22-27 + final norm
 * FP32: connector hidden max 4.9e-4 (absmax 23.2), cap_feats max 1.1e-2 (absmax 1346), cap_feats_2 max 2.1e-5; cos 1.0.
 * BF16: connector cos 0.99934, cap_feats cos 0.99988, cap_feats_2 cos 0.99999. Connector is only 1.5B
   (~6 GB FP32) - keep an FP32 option if BF16 drift shows in images.
-* Full 28-layer parity: pending connector shard 1.
+* Full 28 layers (real weights): FP32 connector hidden max 3.4e-3 (absmax 22.3), cap_feats max 0.116
+  (absmax 1546), cos 1.0; BF16: connector cos 0.9915, cap_feats cos 0.9972 -> default the connector to FP32
+  (~6 GB, 0.18 s) unless image tests show BF16 is fine. Upstream on CUDA runs it under bf16 autocast.
 
 ## 9. Open questions
 
