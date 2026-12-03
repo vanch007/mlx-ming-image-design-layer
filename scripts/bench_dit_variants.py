@@ -1,6 +1,7 @@
 """DiT speed / quality variants: bf16 baseline, compiled RoPE, 8-bit and 4-bit block linears.
 Per-step = one CFG-batched DiT forward (B=2). Quality = cos / rel-L2 of the variant's output vs the
-bf16 baseline output on the same inputs (one forward at t=0.5)."""
+bf16 baseline output on the same inputs (one forward at t=0.5); with an "fp32" variant listed first,
+also cos / rel-L2 vs the FP32 DiT output."""
 import argparse, gc, json, time
 import mlx.core as mx
 import numpy as np
@@ -28,10 +29,11 @@ def inputs(px):
 
 res = {}
 base_out = {}
+fp32_out = {}
 for v in a.variants.split(","):
     D.set_compiled_rope(v == "rope_compiled")
     D.set_fast_paths(v.startswith("fast"))
-    m, _ = D.load_dit(a.model, dtype=mx.bfloat16)
+    m, _ = D.load_dit(a.model, dtype=mx.float32 if v == "fp32" else mx.bfloat16)
     qb = v.split("_")[-1]
     if qb in ("q8", "q4"):
         D.quantize_dit(m, bits=int(qb[1:]))
@@ -47,6 +49,12 @@ for v in a.variants.split(","):
         yf = np.array(y.astype(mx.float32))
         r = {"s_per_step": round(min(ts), 2), "all_s": [round(t, 2) for t in ts], "peak_gib": round(mx.get_peak_memory() / 2**30, 1),
              "weights_gib": round(wgib, 1)}
+        if v == "fp32":
+            fp32_out[px] = yf
+        elif px in fp32_out:
+            b = fp32_out[px].ravel().astype(np.float64); c = yf.ravel().astype(np.float64)
+            r["cos_vs_fp32"] = float(b @ c / np.linalg.norm(b) / np.linalg.norm(c))
+            r["rel_l2_vs_fp32"] = float(np.linalg.norm(b - c) / np.linalg.norm(b))
         if v == "bf16":
             base_out[px] = yf
         elif px in base_out:

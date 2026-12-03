@@ -48,10 +48,11 @@ def build_llm_inputs(cfg, prompt_ids: np.ndarray, grid: np.ndarray, n_query: int
 
 class LayerDecomposePipeline:
     def __init__(self, model_dir: str | Path, llm_dtype=mx.bfloat16, expert_bits: int | None = None,
-                 dit_dtype=mx.bfloat16, low_memory: bool = True):
+                 dit_dtype=mx.bfloat16, low_memory: bool = True, dit_bits: int | None = None):
         self.model_dir = Path(model_dir)
         self.llm_dtype, self.expert_bits, self.dit_dtype = llm_dtype, expert_bits, dit_dtype
         self.low_memory = low_memory
+        self.dit_bits = dit_bits
         self.processor = Processor(self.model_dir)
         self._dit = None
         self._vae = None
@@ -111,6 +112,10 @@ class LayerDecomposePipeline:
         if self._dit is None:
             from .dit import load_dit
             self._dit, _ = load_dit(self.model_dir, dtype=self.dit_dtype)
+            if self.dit_bits:
+                from .dit import quantize_dit
+                quantize_dit(self._dit, bits=self.dit_bits)
+                mx.eval(self._dit.parameters())
         return self._dit
 
     def vae(self):

@@ -32,6 +32,8 @@ ap.add_argument("--seed", type=int, default=42)
 ap.add_argument("--steps", type=int, default=12)
 ap.add_argument("--cfg", type=float, default=2.0)
 ap.add_argument("--expert-bits", type=int, default=None)
+ap.add_argument("--dit-bits", type=int, default=None, help="quantize DiT block linears (8 or 4)")
+ap.add_argument("--fast", action="store_true", help="DiT fused fast paths + compiled RoPE (opt-in)")
 ap.add_argument("--ref", default=None)
 ap.add_argument("--noise", default=None)
 ap.add_argument("--cond-only", action="store_true")
@@ -40,8 +42,12 @@ a = ap.parse_args()
 prompt = Path(a.prompt).read_text() if Path(a.prompt).is_file() else a.prompt
 n_layers = a.num_layers or parse_num_layers(prompt)
 out = Path(a.out); out.mkdir(parents=True, exist_ok=True)
-report = {"image": a.image, "num_layers": n_layers, "resolution": a.resolution, "seed": a.seed, "expert_bits": a.expert_bits}
-pipe = LayerDecomposePipeline(a.model, expert_bits=a.expert_bits)
+report = {"image": a.image, "num_layers": n_layers, "resolution": a.resolution, "seed": a.seed, "expert_bits": a.expert_bits, "dit_bits": a.dit_bits, "fast": a.fast}
+if a.fast:
+    from mlx_ming_image_layer import dit as _D
+    _D.set_fast_paths(True)
+    _D.set_compiled_rope(True)
+pipe = LayerDecomposePipeline(a.model, expert_bits=a.expert_bits, dit_bits=a.dit_bits)
 t0 = time.time()
 cond = pipe.condition(a.image, prompt, a.resolution)
 report["condition"] = dict(cond.timings, total_s=round(time.time() - t0, 2), gen_hw=list(cond.gen_hw))
